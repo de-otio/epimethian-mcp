@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.0] - 2026-12-01 - batch delete, blog delete, archive and delete
+
 ### Added
 - `delete_blog_post(blog_post_id, version, source?, confirm_token?, batch_token?)`
   deletes a published blog post. The post moves to the space trash; the tool

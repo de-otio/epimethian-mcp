@@ -19,6 +19,11 @@ This plan sequences the build against
 | **A-release** (minor, after 8.1.0; provisionally **8.2.0**) | Step A, written once against SDK 2.x and Node ≥ 20: read scope on every tool through the shim, keychain anchor, `policy`/`policy setup`/`policy allow`, scope in instructions and descriptions, change note, `audit.log` deny lines, write ceiling (D15), hot `spaces`/`redact_patterns` (D18) | One concept (a list of spaces); verifiable with the behavioural matrix |
 | **B-release** (the minor after the A-release; provisionally **8.3.0**) | Step B: read log, receipts, distinct-page budget, `log` | Builds on the 8.0.0 handler context (client label) and step A's gate |
 
+**Update 2026-12-01:** 7.7.0 shipped after all, by the owner's decision: three additive
+tools (`delete_blog_post`, `delete_pages`, `archive_and_delete`) on SDK 1.x, overriding D22 for
+that release only. 8.0.0 carries them forward unchanged; W-SDK must port their handlers to the
+new gate. The original note follows.
+
 **There is no 7.7.0.** Step A is built after 8.0.0 against SDK 2.x, so it never rebases over
 the SDK migration and W-SDK never rebases over it (design D22).
 
