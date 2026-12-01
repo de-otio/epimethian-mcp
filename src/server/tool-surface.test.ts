@@ -158,6 +158,9 @@ const GOLDEN_TOOL_ORDER = [
   "create_blog_post",
   "update_blog_post",
   "delete_page",
+  "delete_blog_post",
+  "archive_and_delete",
+  "delete_pages",
   "update_page_section",
   "update_page_sections",
   "prepend_to_page",
@@ -241,6 +244,9 @@ const ANNOTATION_TABLE: Readonly<Record<(typeof GOLDEN_TOOL_ORDER)[number], Row>
   create_blog_post: WR("Create blog post"),
   update_blog_post: DE("Update blog post"),
   delete_page: DE("Delete page", true, true),
+  delete_blog_post: DE("Delete blog post", true, true),
+  archive_and_delete: DE("Archive and delete", false, true),
+  delete_pages: DE("Delete pages", false, true),
   update_page_section: DE("Update page section"),
   update_page_sections: DE("Update page sections"),
   prepend_to_page: WR("Prepend to page"),
@@ -279,9 +285,12 @@ const ANNOTATION_TABLE: Readonly<Record<(typeof GOLDEN_TOOL_ORDER)[number], Row>
 
 /** Exactly the tools that force a client approval prompt on every call (M12). */
 const REQUIRES_USER_INTERACTION = [
+  "archive_and_delete",
   "authorise_destructive_writes",
+  "delete_blog_post",
   "delete_comment",
   "delete_page",
+  "delete_pages",
   "revert_page",
   "upgrade",
 ];
@@ -357,7 +366,7 @@ describe("tool surface: annotations and _meta", () => {
     }
   });
 
-  it("sets requiresUserInteraction on exactly delete_page, revert_page, delete_comment, authorise_destructive_writes and upgrade", async () => {
+  it("sets requiresUserInteraction on exactly delete_page, delete_pages, delete_blog_post, archive_and_delete, revert_page, delete_comment, authorise_destructive_writes and upgrade", async () => {
     const { tools } = await bootServer("unlocked");
     const flagged = tools.filter((t) => t._meta?.[META_KEY] === true).map((t) => t.name);
     expect(flagged.sort()).toEqual(REQUIRES_USER_INTERACTION);

@@ -488,7 +488,7 @@ When you need to fan out destructive writes across many pages — bulk
 doc refreshes, post-migration cleanups, sub-agent fan-out — use
 `authorise_destructive_writes` once to get a `batch_token`, then pass
 it to every subsequent `update_page` / `update_page_section` /
-`update_page_sections` / `delete_page` call. ONE user prompt covers
+`update_page_sections` / `delete_page` / `delete_blog_post` / `archive_and_delete` call. ONE user prompt covers
 the entire batch.
 
 ```
@@ -538,7 +538,8 @@ the entire batch.
   of `page_ids.length × 2` (network-retry headroom — not an
   application-level retry budget). Defaults are 15 min and `N × 1`.
 - The token covers `update_page`, `update_page_section`,
-  `update_page_sections`, and `delete_page`. It does NOT cover
+  `update_page_sections`, `delete_page`, `delete_blog_post` and
+  `archive_and_delete`. It does NOT cover
   `create_page` (no target page_id), `prepend_to_page` /
   `append_to_page` (use the per-call gate; these are non-destructive
   by default), or `find_replace` mode of `update_page_section` (also
@@ -816,7 +817,7 @@ surprise people:
 - `upgrade` declares `readOnlyHint: false` (it runs `npm install -g`) but stays
   reachable in read-only profiles.
 - `_meta["anthropic/requiresUserInteraction"]: true` asks the client for a human
-  approval on every call. It is set on exactly `delete_page`, `revert_page`,
+  approval on every call. It is set on exactly `delete_page`, `delete_pages`, `delete_blog_post`, `archive_and_delete`, `revert_page`,
   `delete_comment`, `authorise_destructive_writes` and `upgrade`.
 
 **Open question (unresolved): parameter-description truncation.** It is not
@@ -855,7 +856,7 @@ with `overwrite: true`. It uploads a new version of the attachment with that
 exact name and asks the user to confirm. Pass `expected_version` as above so a
 newer upload by someone else is not replaced unseen.
 
-## Available Tools (41)
+## Available Tools (44)
 
 | Tool | Description |
 |------|-------------|
@@ -871,6 +872,9 @@ newer upload by someone else is not replaced unseen.
 | `prepend_to_page` | Insert content at the beginning of an existing page (additive, safe) |
 | `append_to_page` | Insert content at the end of an existing page (additive, safe) |
 | `delete_page` | Delete a page |
+| `delete_pages` | Delete up to 50 pages and/or blog posts with one confirmation (all checked first; moves them to the trash) |
+| `delete_blog_post` | Delete a published blog post (moves it to the trash; never purges; drafts refused) |
+| `archive_and_delete` | Write a verified local archive bundle of a page or blog post (storage, Markdown, comments, attachments, metadata with checksums), then move it to the trash |
 | `authorise_destructive_writes` | Pre-authorise a batch of destructive writes (returns `batch_token` consumed by subsequent update / delete calls) |
 | `revert_page` | Revert a page to a previous version |
 | `list_pages` | List pages in a space |

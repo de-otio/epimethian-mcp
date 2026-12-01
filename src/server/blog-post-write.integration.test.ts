@@ -9,6 +9,11 @@
  *   - A4: add_drawio_diagram reads the page before uploading.
  *   - B: create_blog_post (draft by default, publishing always confirmed) and
  *     update_blog_post (the update_page pipeline against /blogposts).
+ *   - delete_blog_post: the delete_page gates against /blogposts; trash only,
+ *     drafts refused; delete_page given a blog post id names this tool.
+ *   - archive_and_delete: a verified local bundle first, then the delete;
+ *     every failure before the delete leaves the content untouched.
+ *   - delete_pages: one confirmation for a checked batch of pages and posts.
  *   - Drafts (7.4.1): the mock answers as Confluence did when probed live.
  *     v1 attachment and content-state calls on a draft need status=draft
  *     (and refuse it on published content), a draft PUT must keep version
@@ -19,8 +24,12 @@
  * the wire (method, path, query, JSON body), not only on tool output.
  */
 
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -98,6 +107,19 @@ vi.mock("./upload-file.js", async (importOriginal) => {
   };
 });
 
+// archive_and_delete: a switch to make bundle verification fail.
+let failVerify = false;
+vi.mock("./archive-bundle.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./archive-bundle.js")>();
+  return {
+    ...actual,
+    verifyBundle: async (...args: Parameters<typeof actual.verifyBundle>) => {
+      if (failVerify) throw new actual.BundleError("injected verification failure");
+      return actual.verifyBundle(...args);
+    },
+  };
+});
+
 const CLOUD_ID = "cloud-blog-test";
 
 // Real client. The handlers' own getConfig() sees a profile (so the profile
@@ -155,6 +177,22 @@ let states: Map<string, { name: string; color: string }>;
 const isDraft = (id: string) => posts.get(id)?.status === "draft";
 /** Next PUT to /blogposts/{id} answers 409 and bumps the stored version. */
 let conflictOnNextBlogPut = false;
+/** Next DELETE of /blogposts/{id} answers 500. */
+let failNextBlogDelete = false;
+/** archive_and_delete fixtures. */
+type Cmt = { id: string; body: string; authorId?: string; createdAt?: string; resolutionStatus?: string; markerRef?: string };
+let footerOf: Map<string, Cmt[]>;
+let inlineOf: Map<string, Cmt[]>;
+let repliesOf: Map<string, Cmt[]>;
+let labelsOf: Map<string, string[]>;
+let childrenOf: Map<string, string[]>;
+let attBytes: Map<string, Uint8Array>;
+/** Attachment downloads answer 500. */
+let failDownloads = false;
+/** Bump this content's version when its first attachment is downloaded. */
+let bumpOnDownload: string | undefined;
+/** Add a footer comment to this content when an attachment is downloaded. */
+let addCommentOnDownload: string | undefined;
 
 function resetFixtures(): void {
   pages = new Map([
@@ -166,6 +204,17 @@ function resetFixtures(): void {
     [DRAFT_ID, { id: DRAFT_ID, title: "Coming soon", spaceId: DOCS_ID, status: "draft", version: 1, body: BODY }],
   ]);
   conflictOnNextBlogPut = false;
+  failNextBlogDelete = false;
+  footerOf = new Map();
+  inlineOf = new Map();
+  repliesOf = new Map();
+  labelsOf = new Map();
+  childrenOf = new Map();
+  attBytes = new Map();
+  failDownloads = false;
+  bumpOnDownload = undefined;
+  addCommentOnDownload = undefined;
+  failVerify = false;
   attachments = new Map();
   states = new Map();
 }
@@ -178,6 +227,17 @@ const json = (data: unknown, status = 200) =>
     status,
     headers: { "content-type": "application/json" },
   });
+
+function commentView(c: Cmt) {
+  return {
+    id: c.id,
+    status: "current",
+    version: { number: 1, ...(c.authorId ? { authorId: c.authorId } : {}), ...(c.createdAt ? { createdAt: c.createdAt } : {}) },
+    body: { storage: { value: c.body } },
+    ...(c.resolutionStatus ? { resolutionStatus: c.resolutionStatus } : {}),
+    ...(c.markerRef ? { properties: { "inline-marker-ref": c.markerRef } } : {}),
+  };
+}
 
 function view(item: Item, withBody: boolean) {
   return {
@@ -221,6 +281,11 @@ const fetchMock = vi.fn(async (input: unknown, init?: { method?: string; body?: 
   if ((m = p.match(/^v2:\/pages\/(\d+)$/))) {
     const item = pages.get(m[1]);
     if (method === "GET") return item ? json(view(item, withBody)) : json({ message: "nf" }, 404);
+    if (method === "DELETE") {
+      if (!item) return json({ message: "nf" }, 404);
+      pages.delete(m[1]);
+      return new Response(null, { status: 204 });
+    }
     if (method === "PUT" && item) {
       const sent = body as { version: { number: number }; title: string; body?: { value: string } };
       item.version = sent.version.number;
@@ -235,11 +300,28 @@ const fetchMock = vi.fn(async (input: unknown, init?: { method?: string; body?: 
       if (id === BLOG_500) return json({ message: "boom" }, 500);
       const item = posts.get(id);
       if (!item) return json({ message: "nf" }, 404);
-      // A never-published draft is only returned when asked for by status.
-      if (item.status === "draft" && url.searchParams.get("status") !== "draft") {
+      // A never-published draft is only returned when asked for by status;
+      // a trashed post only when asked for as trashed.
+      if (item.status !== "current" && url.searchParams.get("status") !== item.status) {
         return json({ message: "nf" }, 404);
       }
       return json(view(item, withBody));
+    }
+    if (method === "DELETE") {
+      if (failNextBlogDelete) {
+        failNextBlogDelete = false;
+        return json({ message: "boom" }, 500);
+      }
+      const item = posts.get(id);
+      if (!item) return json({ message: "nf" }, 404);
+      // As on Cloud: a published post goes to the trash (no longer readable
+      // as current); a draft needs draft=true and is gone for good.
+      if (item.status === "draft" && url.searchParams.get("draft") !== "true") {
+        return json({ message: "nf" }, 404);
+      }
+      if (item.status === "draft" || url.searchParams.get("purge") === "true") posts.delete(id);
+      else item.status = "trashed";
+      return new Response(null, { status: 204 });
     }
     if (method === "PUT") {
       const item = posts.get(id);
@@ -279,6 +361,41 @@ const fetchMock = vi.fn(async (input: unknown, init?: { method?: string; body?: 
     posts.set(NEW_POST_ID, item);
     return json(view(item, false));
   }
+  if ((m = p.match(/^v2:\/pages\/(\d+)\/direct-children$/)) && method === "GET") {
+    return json({ results: (childrenOf.get(m[1]) ?? []).map((id) => ({ id, type: "page", title: "Child", status: "current" })) });
+  }
+  if ((m = p.match(/^v2:\/(pages|blogposts)\/(\d+)\/(footer|inline)-comments$/)) && method === "GET") {
+    const list = (m[3] === "footer" ? footerOf : inlineOf).get(m[2]) ?? [];
+    return json({ results: list.map(commentView) });
+  }
+  if ((m = p.match(/^v2:\/(footer|inline)-comments\/(\d+)\/children$/)) && method === "GET") {
+    return json({ results: (repliesOf.get(m[2]) ?? []).map(commentView) });
+  }
+  if ((m = p.match(/^v2:\/attachments\/(att\d+)$/)) && method === "GET") {
+    for (const [container, list] of attachments) {
+      const a = list.find((x) => x.id === m![1]);
+      if (a) {
+        const kind = posts.has(container) ? "blogPostId" : "pageId";
+        return json({ id: a.id, title: a.title, fileSize: attBytes.get(a.id)?.byteLength, mediaType: "application/octet-stream", downloadLink: `/download/attachments/${container}/${a.id}`, [kind]: container });
+      }
+    }
+    return json({ message: "nf" }, 404);
+  }
+  if ((m = url.pathname.match(/^\/wiki\/download\/attachments\/(\d+)\/(att\d+)$/)) && method === "GET") {
+    if (failDownloads) return json({ message: "boom" }, 500);
+    if (bumpOnDownload !== undefined) {
+      const item = pages.get(bumpOnDownload) ?? posts.get(bumpOnDownload);
+      if (item) item.version += 1;
+      bumpOnDownload = undefined;
+    }
+    if (addCommentOnDownload !== undefined) {
+      const list = footerOf.get(addCommentOnDownload) ?? [];
+      footerOf.set(addCommentOnDownload, [...list, { id: "8999", body: "<p>Late comment</p>" }]);
+      addCommentOnDownload = undefined;
+    }
+    const data = attBytes.get(m[2]);
+    return data ? new Response(Uint8Array.from(data), { status: 200 }) : json({ message: "nf" }, 404);
+  }
   if (p === "v2:/footer-comments" && method === "POST") {
     const target = (body as { blogPostId?: string }).blogPostId;
     if (target !== undefined && isDraft(target)) {
@@ -302,7 +419,9 @@ const fetchMock = vi.fn(async (input: unknown, init?: { method?: string; body?: 
     const [, kind, id, what] = m;
     const found = kind === "pages" ? pages.has(id) : posts.has(id) && !isDraft(id);
     if (!found) return json({ message: "nf" }, 404);
-    if (what === "labels") return json({ results: [] });
+    if (what === "labels") {
+      return json({ results: (labelsOf.get(id) ?? []).map((name, i) => ({ id: String(i + 1), prefix: "global", name })) });
+    }
     const name = url.searchParams.get("filename")?.toLowerCase();
     const list = attachments.get(id) ?? [];
     const hits = name ? list.filter((a) => a.title.toLowerCase() === name) : list;
@@ -1129,5 +1248,499 @@ describe("tool allowlist: denying create_blog_post", () => {
     expect(handlers.has("create_blog_post")).toBe(false);
     expect(handlers.has("update_blog_post")).toBe(true);
     expect(handlers.has("create_page")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// delete_blog_post
+// ---------------------------------------------------------------------------
+
+const deleteBlog = (args: Record<string, unknown>) =>
+  call("delete_blog_post", { blog_post_id: BLOG_ID, version: 4, ...args });
+
+/** First call mints a soft-confirmation token; the second spends it. */
+async function deleteBlogConfirmed(args: Record<string, unknown>) {
+  const first = await deleteBlog(args);
+  expect(first.structured?.kind).toBe("confirmation_required");
+  const token = first.structured?.confirm_token as string;
+  return deleteBlog({ ...args, confirm_token: token });
+}
+
+const deletes = () => writes().filter((r) => r.method === "DELETE");
+
+describe("delete_blog_post", () => {
+  beforeAll(async () => {
+    await boot(undefined);
+  });
+
+  it("moves a published post to the trash after confirmation, with no query parameters", async () => {
+    const r = await deleteBlogConfirmed({});
+    expect(r.isError).toBe(false);
+    expect(r.structured).toEqual({ kind: "deleted", page_id: BLOG_ID, last_version: 4 });
+    expect(r.text).toContain("moved to the trash");
+    expect(deletes()).toHaveLength(1);
+    expect(deletes()[0].path).toBe(v2(`/blogposts/${BLOG_ID}`));
+    // Never purge, never the draft path.
+    expect([...deletes()[0].query.keys()]).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("trashed");
+    expect(mockLogMutation).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "delete_blog_post", pageId: BLOG_ID, oldVersion: 4 }),
+    );
+  });
+
+  it("asks for confirmation first and sends nothing until then", async () => {
+    const r = await deleteBlog({});
+    expect(r.structured?.kind).toBe("confirmation_required");
+    expect(writes()).toEqual([]);
+  });
+
+  it("refuses a stale version before asking, and sends no DELETE", async () => {
+    const r = await deleteBlog({ version: 3 });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/version 4/);
+    expect(r.structured?.kind).not.toBe("confirmation_required");
+    expect(writes()).toEqual([]);
+  });
+
+  it("refuses when the post changed between confirmation and delete", async () => {
+    const first = await deleteBlog({});
+    const token = first.structured?.confirm_token as string;
+    posts.get(BLOG_ID)!.version = 5;
+    const r = await deleteBlog({ confirm_token: token });
+    expect(r.isError).toBe(true);
+    expect(deletes()).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+
+  it("does not accept a token minted for another version", async () => {
+    const first = await deleteBlog({});
+    const token = first.structured?.confirm_token as string;
+    posts.get(BLOG_ID)!.version = 5;
+    const r = await deleteBlog({ version: 5, confirm_token: token });
+    expect(r.isError).toBe(true);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("refuses source=chained_tool_output without asking or deleting", async () => {
+    const r = await deleteBlog({ source: "chained_tool_output" });
+    expect(r.isError).toBe(true);
+    expect(r.structured?.kind).not.toBe("confirmation_required");
+    expect(writes()).toEqual([]);
+  });
+
+  it("given a page id, says so, names delete_page, and deletes nothing", async () => {
+    const r = await deleteBlog({ blog_post_id: PAGE_ID });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(`id ${PAGE_ID} is a page`);
+    expect(r.text).toContain("delete_page");
+    expect(writes()).toEqual([]);
+    expect(pages.has(PAGE_ID)).toBe(true);
+  });
+
+  it("refuses a draft (Confluence would delete it permanently)", async () => {
+    const r = await deleteBlog({ blog_post_id: DRAFT_ID, version: 1 });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/draft/i);
+    expect(writes()).toEqual([]);
+    expect(posts.has(DRAFT_ID)).toBe(true);
+  });
+
+  it("an unknown id is a not-found and sends no DELETE", async () => {
+    const r = await deleteBlog({ blog_post_id: MISSING, version: 1 });
+    expect(r.isError).toBe(true);
+    expect(writes()).toEqual([]);
+  });
+
+  it("a failed DELETE is reported as an error and logged", async () => {
+    const first = await deleteBlog({});
+    failNextBlogDelete = true;
+    const r = await deleteBlog({ confirm_token: first.structured?.confirm_token as string });
+    expect(r.isError).toBe(true);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+
+  it("a confirm_token is single-use", async () => {
+    const first = await deleteBlog({});
+    const token = first.structured?.confirm_token as string;
+    // Restore a fresh post with the same id and version after the delete.
+    expect((await deleteBlog({ confirm_token: token })).isError).toBe(false);
+    posts.set(BLOG_ID, { id: BLOG_ID, title: "Release notes", spaceId: DOCS_ID, status: "current", version: 4, body: BODY });
+    const again = await deleteBlog({ confirm_token: token });
+    expect(again.isError || again.structured?.kind === "confirmation_required").toBe(true);
+    expect(deletes()).toHaveLength(1);
+  });
+});
+
+describe("delete_blog_post: batch_token", () => {
+  beforeAll(async () => {
+    await boot(undefined);
+  });
+
+  async function mintBatch(ids: string[]): Promise<string> {
+    const args = { page_ids: ids, ttl_seconds: 900, reason: "Retire old release notes" };
+    const first = await call("authorise_destructive_writes", args);
+    const second = await call("authorise_destructive_writes", { ...args, confirm_token: first.structured?.confirm_token });
+    return second.structured?.batch_token as string;
+  }
+
+  it("a batch_token covering the post skips the per-call prompt", async () => {
+    const batch = await mintBatch([BLOG_ID]);
+    const r = await deleteBlog({ batch_token: batch });
+    expect(r.isError).toBe(false);
+    expect(r.structured?.kind).toBe("deleted");
+    expect(deletes()).toHaveLength(1);
+  });
+
+  it("a batch_token for another id falls back to the per-call prompt", async () => {
+    const batch = await mintBatch([BLOG_OPS]);
+    const r = await deleteBlog({ batch_token: batch });
+    expect(r.structured?.kind).toBe("confirmation_required");
+    expect(deletes()).toEqual([]);
+  });
+});
+
+describe("delete_blog_post: space allowlist", () => {
+  beforeAll(async () => {
+    await boot({ spaces: ["DOCS"] });
+  });
+  beforeEach(async () => {
+    (await import("./space-allowlist.js")).pageSpaceCache._resetForTest();
+  });
+
+  it("refuses a post outside the allowed spaces without asking", async () => {
+    const r = await deleteBlog({ blog_post_id: BLOG_OPS, version: 2 });
+    expect(r.isError).toBe(true);
+    expect(r.structured?.kind).not.toBe("confirmation_required");
+    expect(writes()).toEqual([]);
+  });
+
+  it("allows a post inside the allowed spaces", async () => {
+    const r = await deleteBlogConfirmed({});
+    expect(r.isError).toBe(false);
+  });
+});
+
+describe("delete_page given a blog post id", () => {
+  beforeAll(async () => {
+    await boot(undefined);
+  });
+
+  it("names delete_blog_post and deletes nothing", async () => {
+    const first = await call("delete_page", { page_id: BLOG_ID, version: 4 });
+    const token = first.structured?.confirm_token as string | undefined;
+    const r = token ? await call("delete_page", { page_id: BLOG_ID, version: 4, confirm_token: token }) : first;
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(`id ${BLOG_ID} is a blog post`);
+    expect(r.text).toContain("delete_blog_post");
+    expect(deletes()).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// archive_and_delete
+// ---------------------------------------------------------------------------
+
+describe("archive_and_delete", () => {
+  let root: string;
+  let out: string;
+  let cwdSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeAll(async () => {
+    await boot(undefined);
+  });
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), "archive-it-")));
+    out = join(root, "archive");
+    await mkdir(out);
+    cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(root);
+    // A blog post with a label, an attachment, a footer comment with a
+    // reply, and an inline comment on a highlighted passage.
+    posts.get(BLOG_ID)!.body =
+      BODY + `<p>See <ac:inline-comment-marker ac:ref="ref-1">this passage</ac:inline-comment-marker>.</p>`;
+    labelsOf.set(BLOG_ID, ["release"]);
+    attachments.set(BLOG_ID, [{ id: "att5001", title: "diagram.drawio", version: 2 }]);
+    attBytes.set("att5001", new TextEncoder().encode("<mxfile/>"));
+    footerOf.set(BLOG_ID, [{ id: "8001", body: "<p>Nice post</p>", authorId: "acc-1", createdAt: "2026-11-01T10:00:00Z" }]);
+    repliesOf.set("8001", [{ id: "8002", body: "<p>Thanks</p>", authorId: "acc-2" }]);
+    inlineOf.set(BLOG_ID, [{ id: "8003", body: "<p>Typo here</p>", resolutionStatus: "open", markerRef: "ref-1" }]);
+  });
+  afterEach(async () => {
+    cwdSpy.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const archive = (args: Record<string, unknown>) =>
+    call("archive_and_delete", { content_id: BLOG_ID, version: 4, output_dir: out, ...args });
+  async function archiveConfirmed(args: Record<string, unknown>) {
+    const first = await archive(args);
+    expect(first.structured?.kind, first.text).toBe("confirmation_required");
+    return archive({ ...args, confirm_token: first.structured?.confirm_token });
+  }
+  const slugDir = (id: string, title: string) =>
+    join(out, `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${id}`);
+
+  it("blog post: writes a verified bundle, then moves the post to the trash", async () => {
+    const r = await archiveConfirmed({});
+    expect(r.isError, r.text).toBe(false);
+    const dir = slugDir(BLOG_ID, "Release notes");
+    expect(r.structured).toMatchObject({
+      kind: "archived_and_deleted",
+      page_id: BLOG_ID,
+      content_type: "blogpost",
+      bundle_path: dir,
+      attachment_count: 1,
+      file_count: 5,
+      disposition: "trashed",
+    });
+    expect(await readdir(out)).toEqual(["release-notes-7001"]);
+    expect(await readFile(join(dir, "storage.xhtml"), "utf8")).toBe(posts.get(BLOG_ID)!.body);
+    expect(await readFile(join(dir, "attachments", "diagram.drawio"), "utf8")).toBe("<mxfile/>");
+    const comments = await readFile(join(dir, "comments.md"), "utf8");
+    expect(comments).toContain("author acc-1");
+    expect(comments).toContain("Thanks");
+    expect(comments).toContain("> Highlighted passage: this passage");
+    const meta = JSON.parse(await readFile(join(dir, "metadata.json"), "utf8"));
+    expect(meta).toMatchObject({ id: BLOG_ID, type: "blogpost", version: 4, labels: ["release"], space: { key: "DOCS" } });
+    expect(meta.comments).toEqual({ footer: 2, inline: 1 });
+    expect(meta.not_included.join(" ")).toMatch(/version history/);
+    // The delete went to /blogposts without purge, after the bundle existed.
+    expect(deletes()).toHaveLength(1);
+    expect(deletes()[0].path).toBe(v2(`/blogposts/${BLOG_ID}`));
+    expect([...deletes()[0].query.keys()]).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("trashed");
+  });
+
+  it("page: archives and deletes through /pages", async () => {
+    const r = await archiveConfirmed({ content_id: PAGE_ID });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.structured?.content_type).toBe("page");
+    expect(deletes().map((d) => d.path)).toEqual([v2(`/pages/${PAGE_ID}`)]);
+    expect(pages.has(PAGE_ID)).toBe(false);
+  });
+
+  it("the prompt names type, title, space and bundle path; nothing is written before confirmation", async () => {
+    const first = await archive({});
+    expect(first.structured?.kind).toBe("confirmation_required");
+    const summary = String(first.structured?.human_summary ?? first.text);
+    expect(summary).toContain("blog post");
+    expect(summary).toContain('"Release notes"');
+    expect(summary).toContain("DOCS");
+    expect(summary).toContain(slugDir(BLOG_ID, "Release notes"));
+    expect(writes()).toEqual([]);
+    expect(await readdir(out)).toEqual([]);
+  });
+
+  it("refuses a stale version: no prompt, no files, no delete", async () => {
+    const r = await archive({ version: 3 });
+    expect(r.isError).toBe(true);
+    expect(r.structured?.kind).not.toBe("confirmation_required");
+    expect(await readdir(out)).toEqual([]);
+    expect(writes()).toEqual([]);
+  });
+
+  it("a failed attachment download (build failure) deletes nothing and leaves the partial bundle", async () => {
+    const first = await archive({});
+    failDownloads = true;
+    const r = await archive({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("nothing was deleted");
+    expect(await readdir(out)).toEqual(["release-notes-7001.partial"]);
+    expect(deletes()).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+
+  it("a verification failure deletes nothing", async () => {
+    const first = await archive({});
+    failVerify = true;
+    const r = await archive({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("injected verification failure");
+    expect(deletes()).toEqual([]);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+
+  it("a delete failure keeps the bundle and reports both facts", async () => {
+    const first = await archive({});
+    failNextBlogDelete = true;
+    const r = await archive({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("is kept");
+    expect(r.text).toContain("The delete failed");
+    expect(await readdir(out)).toEqual(["release-notes-7001"]);
+    expect(posts.get(BLOG_ID)?.status).toBe("current");
+  });
+
+  it("content that changes while archiving is not deleted; the bundle is kept and called stale", async () => {
+    const first = await archive({});
+    bumpOnDownload = BLOG_ID;
+    const r = await archive({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/stale/);
+    expect(await readdir(out)).toEqual(["release-notes-7001"]);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("a comment added while archiving (no version change) also stops the delete", async () => {
+    const first = await archive({});
+    // Attachments are downloaded after the comments were read.
+    addCommentOnDownload = BLOG_ID;
+    const r = await archive({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/comments or labels changed/);
+    expect(r.text).toMatch(/stale/);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("refuses source=chained_tool_output, drafts, pages with children, an existing bundle and paths outside cwd", async () => {
+    expect((await archive({ source: "chained_tool_output" })).isError).toBe(true);
+    expect((await archive({ content_id: DRAFT_ID, version: 1 })).isError).toBe(true);
+    childrenOf.set(PAGE_ID, ["5002"]);
+    const kids = await archive({ content_id: PAGE_ID });
+    expect(kids.isError).toBe(true);
+    expect(kids.text).toMatch(/child pages/);
+    await mkdir(slugDir(BLOG_ID, "Release notes"));
+    const existing = await archive({});
+    expect(existing.isError).toBe(true);
+    expect(existing.text).toMatch(/already exists/);
+    expect((await archive({ output_dir: tmpdir() })).isError).toBe(true);
+    await mkdir(join(root, ".hidden"));
+    expect((await archive({ output_dir: join(root, ".hidden") })).isError).toBe(true);
+    expect((await archive({ output_dir: join(root, "missing") })).isError).toBe(true);
+    expect(writes()).toEqual([]);
+  });
+
+  it("a token minted for one output_dir does not authorise another", async () => {
+    const first = await archive({});
+    const other = join(root, "elsewhere");
+    await mkdir(other);
+    const r = await archive({ output_dir: other, confirm_token: first.structured?.confirm_token });
+    expect(r.isError || r.structured?.kind === "confirmation_required").toBe(true);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("round trip: a post re-created from storage.xhtml has the same storage format", async () => {
+    const original = posts.get(BLOG_ID)!.body;
+    const r = await archiveConfirmed({});
+    expect(r.isError, r.text).toBe(false);
+    const storage = await readFile(join(String(r.structured?.bundle_path), "storage.xhtml"), "utf8");
+    const created = await createBlog({ title: "Release notes", body: storage });
+    expect(created.isError, created.text).toBe(false);
+    expect(posts.get(NEW_POST_ID)?.body).toBe(original);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// delete_pages
+// ---------------------------------------------------------------------------
+
+describe("delete_pages", () => {
+  beforeAll(async () => {
+    await boot(undefined);
+  });
+
+  const batch = [
+    { content_id: PAGE_ID, version: 4 },
+    { content_id: BLOG_ID, version: 4 },
+    { content_id: BLOG_OPS, version: 2 },
+  ];
+  const delMany = (args: Record<string, unknown>) => call("delete_pages", { items: batch, ...args });
+
+  it("one confirmation deletes every item, pages through /pages and posts through /blogposts", async () => {
+    const first = await delMany({});
+    expect(first.structured?.kind).toBe("confirmation_required");
+    expect(writes()).toEqual([]);
+    const summary = String(first.structured?.human_summary ?? first.text);
+    for (const want of [PAGE_ID, BLOG_ID, BLOG_OPS, '"Runbook"', '"Release notes"', "OPS", "blog post", "page", "3 items"]) {
+      expect(summary).toContain(want);
+    }
+    const r = await delMany({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.structured).toEqual({
+      kind: "deleted_batch",
+      deleted: [
+        { id: PAGE_ID, type: "page", last_version: 4 },
+        { id: BLOG_ID, type: "blogpost", last_version: 4 },
+        { id: BLOG_OPS, type: "blogpost", last_version: 2 },
+      ],
+      failed: [],
+    });
+    expect(deletes().map((d) => d.path)).toEqual([
+      v2(`/pages/${PAGE_ID}`),
+      v2(`/blogposts/${BLOG_ID}`),
+      v2(`/blogposts/${BLOG_OPS}`),
+    ]);
+    for (const d of deletes()) expect([...d.query.keys()]).toEqual([]);
+  });
+
+  it("one bad item refuses the whole batch before any prompt", async () => {
+    for (const bad of [
+      { content_id: BLOG_ID, version: 3 }, // stale
+      { content_id: DRAFT_ID, version: 1 }, // draft
+      { content_id: MISSING, version: 1 }, // missing
+    ]) {
+      const r = await call("delete_pages", { items: [{ content_id: PAGE_ID, version: 4 }, bad] });
+      expect(r.isError, JSON.stringify(bad)).toBe(true);
+      expect(r.text).toContain("nothing was deleted");
+      expect(r.text).toContain(bad.content_id);
+      expect(r.structured?.kind).not.toBe("confirmation_required");
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  it("refuses duplicate ids and source=chained_tool_output", async () => {
+    const dup = await call("delete_pages", { items: [{ content_id: PAGE_ID, version: 4 }, { content_id: PAGE_ID, version: 4 }] });
+    expect(dup.isError).toBe(true);
+    expect((await delMany({ source: "chained_tool_output" })).isError).toBe(true);
+    expect(writes()).toEqual([]);
+  });
+
+  it("the token is bound to the exact list of ids and versions", async () => {
+    const first = await delMany({});
+    const token = first.structured?.confirm_token;
+    const fewer = await call("delete_pages", { items: batch.slice(0, 2), confirm_token: token });
+    expect(fewer.isError || fewer.structured?.kind === "confirmation_required").toBe(true);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("an item that changes after the prompt makes the confirmed call refuse the whole batch", async () => {
+    const first = await delMany({});
+    posts.get(BLOG_ID)!.version = 5;
+    const r = await delMany({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("nothing was deleted");
+    expect(r.text).toContain(BLOG_ID);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("a failed DELETE is reported per item", async () => {
+    const first = await delMany({});
+    failNextBlogDelete = true;
+    const r = await delMany({ confirm_token: first.structured?.confirm_token });
+    expect(r.isError).toBe(true);
+    expect((r.structured?.failed as { id: string }[]).map((f) => f.id)).toEqual([BLOG_ID]);
+    expect(pages.has(PAGE_ID)).toBe(false);
+    expect(posts.get(BLOG_OPS)?.status).toBe("trashed");
+  });
+});
+
+describe("delete_pages: space allowlist", () => {
+  beforeAll(async () => {
+    await boot({ spaces: ["DOCS"] });
+  });
+  beforeEach(async () => {
+    (await import("./space-allowlist.js")).pageSpaceCache._resetForTest();
+  });
+
+  it("an item outside the allowed spaces refuses the whole batch", async () => {
+    const r = await call("delete_pages", {
+      items: [
+        { content_id: BLOG_ID, version: 4 },
+        { content_id: BLOG_OPS, version: 2 },
+      ],
+    });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(BLOG_OPS);
+    expect(writes()).toEqual([]);
   });
 });

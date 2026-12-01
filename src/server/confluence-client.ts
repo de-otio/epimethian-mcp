@@ -830,6 +830,17 @@ export const CommentSchema = z.object({
     storage: z.object({ value: z.string() }).optional(),
   }).optional(),
   resolutionStatus: z.string().optional(),
+  // Inline comments: which marker in the body they hang on, and the text
+  // that was highlighted. Both spellings are accepted (kebab-case is what v2
+  // documents; camelCase is tolerated). Read by archive_and_delete only.
+  properties: z
+    .object({
+      "inline-marker-ref": z.string().optional(),
+      "inline-original-selection": z.string().optional(),
+      inlineMarkerRef: z.string().optional(),
+      inlineOriginalSelection: z.string().optional(),
+    })
+    .optional(),
   _links: z.object({ webui: z.string().optional() }).optional(),
 });
 
@@ -986,10 +997,12 @@ export class ConfluenceNotFoundError extends ConfluenceApiError {}    // 404
  * message test for this class first.
  */
 export class ContentIsBlogPostError extends ConfluenceNotFoundError {
-  constructor(id: string) {
+  constructor(
+    id: string,
+    advice = "blog posts can be read with get_page and get_comments."
+  ) {
     const message =
-      `id ${id} is a blog post. This tool works on pages only; ` +
-      `blog posts can be read with get_page and get_comments.`;
+      `id ${id} is a blog post. This tool works on pages only; ${advice}`;
     super(404, message);
     this.name = "ContentIsBlogPostError";
     this.message = message;
@@ -1001,10 +1014,9 @@ export class ContentIsBlogPostError extends ConfluenceNotFoundError {
  * the id of a page. Also a not-found, so every catch site fails closed.
  */
 export class ContentIsPageError extends ConfluenceNotFoundError {
-  constructor(id: string) {
+  constructor(id: string, advice = "use update_page to edit a page.") {
     const message =
-      `id ${id} is a page, not a blog post. This tool works on blog posts only; ` +
-      `use update_page to edit a page.`;
+      `id ${id} is a page, not a blog post. This tool works on blog posts only; ${advice}`;
     super(404, message);
     this.name = "ContentIsPageError";
     this.message = message;
@@ -2132,7 +2144,17 @@ export async function deletePage(
   expectedVersion?: number,
 ): Promise<void> {
   if (expectedVersion !== undefined) {
-    const page = await v2Get(`/pages/${pageId}`, {});
+    let page: unknown;
+    try {
+      page = await v2Get(`/pages/${pageId}`, {});
+    } catch (err) {
+      // A blog post id: point at delete_blog_post instead of "not found".
+      // The probe can only turn this not-found into a more specific one.
+      if (err instanceof ConfluenceNotFoundError && (await isReadableBlogPost(pageId))) {
+        throw new ContentIsBlogPostError(pageId, "use delete_blog_post to delete a blog post.");
+      }
+      throw err;
+    }
     const parsed = PageSchema.parse(page);
     const actualVersion = parsed.version?.number;
     if (actualVersion !== undefined && actualVersion !== expectedVersion) {
@@ -2153,6 +2175,118 @@ export async function deletePage(
     throw err;
   }
   pageCache.delete(pageId);
+}
+
+/**
+ * Delete a published blog post: `DELETE /blogposts/{id}` with no query
+ * parameters, which moves the post to the space trash, where a space admin
+ * can restore it. `purge` is never sent, so this cannot remove a post
+ * permanently.
+ *
+ * Drafts are refused: Confluence deletes a draft permanently (`draft=true`),
+ * with no trash. Posts already in the trash, or in any other state, are
+ * refused too. A page id fails with ContentIsPageError before any write.
+ *
+ * `expectedVersion` is required: the post is read first and a mismatch throws
+ * ConfluenceConflictError, as deletePage does for pages.
+ */
+export async function deleteBlogPost(
+  blogPostId: string,
+  expectedVersion: number,
+): Promise<void> {
+  await assertDeletableBlogPost(blogPostId, expectedVersion);
+  try {
+    await v2Delete(`/blogposts/${blogPostId}`);
+  } catch (err) {
+    if (err instanceof WriteOutcomeUnknownError) {
+      noteWriteOutcomeUnknown(blogPostId, (await getConfig()).sealedCloudId);
+    }
+    throw err;
+  }
+}
+
+/**
+ * What archive_and_delete records about a page or blog post. Read straight
+ * from v2 (never pageCache), body in storage format. Fields Confluence may
+ * omit are optional; the caller decides what is required.
+ */
+export const ArchiveInfoSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string().optional(),
+  spaceId: z.string().optional(),
+  parentId: z.string().nullable().optional(),
+  authorId: z.string().optional(),
+  createdAt: z.string().optional(),
+  version: z
+    .object({
+      number: z.number(),
+      createdAt: z.string().optional(),
+      authorId: z.string().optional(),
+    })
+    .optional(),
+  body: z.object({ storage: z.object({ value: z.string() }).optional() }).optional(),
+  _links: z.object({ webui: z.string().optional(), base: z.string().optional() }).optional(),
+});
+export type ArchiveInfo = z.infer<typeof ArchiveInfoSchema>;
+
+export async function getArchiveInfo(
+  id: string,
+  type: ContentType,
+  includeBody: boolean
+): Promise<ArchiveInfo> {
+  assertNumericContentId(id);
+  const raw = await v2Get(`/${segmentFor(type)}/${id}`, includeBody ? { "body-format": "storage" } : {});
+  return ArchiveInfoSchema.parse(raw);
+}
+
+/** Whether a page has at least one direct child of any kind. */
+export async function pageHasChildren(pageId: string): Promise<boolean> {
+  assertNumericContentId(pageId);
+  return (await getPageChildren(pageId, 1)).length > 0;
+}
+
+/**
+ * The read-only checks of deleteBlogPost: the id is a blog post (not a page),
+ * it is published, and it is at `expectedVersion`. Throws otherwise; never
+ * writes. The handler calls it before asking the user, so nobody is asked to
+ * approve a delete that would be refused; deleteBlogPost repeats it just
+ * before the write.
+ */
+export async function assertDeletableBlogPost(
+  blogPostId: string,
+  expectedVersion: number,
+): Promise<void> {
+  let post: BlogPostData;
+  try {
+    post = await getBlogPost(blogPostId, false);
+  } catch (err) {
+    if (err instanceof ContentIsPageError) {
+      throw new ContentIsPageError(blogPostId, "use delete_page to delete a page.");
+    }
+    throw err;
+  }
+  if (post.status !== "current") {
+    throw new Error(
+      post.status === "draft"
+        ? `Blog post ${blogPostId} is an unpublished draft. Confluence deletes drafts ` +
+          `permanently (no trash), so delete_blog_post refuses them. Nothing was deleted.`
+        : `Blog post ${blogPostId} is not published (status: ${post.status ?? "unknown"}). ` +
+          `delete_blog_post only moves published posts to the trash. Nothing was deleted.`
+    );
+  }
+  const actualVersion = post.version?.number;
+  if (actualVersion === undefined) {
+    throw new Error(
+      `Could not read the current version of blog post ${blogPostId}. Nothing was deleted.`
+    );
+  }
+  if (actualVersion !== expectedVersion) {
+    throw new ConfluenceConflictError(blogPostId, {
+      currentVersion: actualVersion,
+      attemptedVersion: expectedVersion,
+    });
+  }
 }
 
 /**

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `delete_blog_post(blog_post_id, version, source?, confirm_token?, batch_token?)`
+  deletes a published blog post. The post moves to the space trash; the tool
+  never purges. Drafts are refused (Confluence deletes them permanently). It
+  has the gates of `delete_page`: space allowlist, `chained_tool_output`
+  refused, version check, confirmation or `batch_token`, write budget,
+  mutation log. Type, status and version are checked before the user is asked
+  and again just before the delete. Tested against a mocked API only; the
+  live DELETE path has not yet run against a real site.
+
+- `archive_and_delete(content_id, version, output_dir, source?, confirm_token?, batch_token?)`
+  writes a local archive bundle of a page or blog post (`storage.xhtml`,
+  `post.md`, `comments.md`, `attachments/`, `metadata.json` with a SHA-256
+  for every file), verifies it, re-checks that the content has not changed,
+  and only then moves the content to the trash. Any failure before the delete
+  leaves the content untouched; a failed delete keeps the bundle and reports
+  both. Refuses drafts, pages with child pages and output outside the working
+  directory. Not available in gateway mode. Like `delete_blog_post`, tested
+  against a mocked API only.
+
+- `delete_pages(items: {content_id, version}[], source?, confirm_token?)`
+  deletes up to 50 pages and/or published blog posts after one
+  confirmation, instead of one client prompt per `delete_page` call. Every
+  item is checked before the prompt and again when the confirmed call
+  arrives; any failing item refuses the whole batch. Items move to the trash
+  one by one and are reported individually.
+
+### Changed
+- `delete_page` given a blog post ID now says it is a blog post and points to
+  `delete_blog_post`, instead of reporting not-found.
+
 ## [7.6.1] - 2026-11-26 - fail-closed profile registry
 
 ### Fixed

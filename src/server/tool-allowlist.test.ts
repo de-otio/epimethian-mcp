@@ -47,7 +47,7 @@ describe("resolveToolFilter (F2)", () => {
 
   it("F2: unknown tool names in allowed_tools abort startup", () => {
     expect(() =>
-      resolveToolFilter({ allowed_tools: ["delete_pages"] }),
+      resolveToolFilter({ allowed_tools: ["delete_pagez"] }),
     ).toThrow(/unknown tool name/);
   });
 

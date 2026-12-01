@@ -292,6 +292,7 @@ describe("tool surface table", () => {
 
   it("pins the unavailable list (order is table order)", () => {
     expect(unavailableToolsFor("gateway")).toEqual([
+      "archive_and_delete",
       "search_pages",
       "add_attachment",
       "add_drawio_diagram",
@@ -804,6 +805,8 @@ const GOLDEN_GATEWAY_TOOLS = [
   "create_blog_post",
   "update_blog_post",
   "delete_page",
+  "delete_blog_post",
+  "delete_pages",
   "update_page_section",
   "update_page_sections",
   "prepend_to_page",

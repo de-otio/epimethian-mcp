@@ -1,9 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { readFile, writeFile, mkdtemp, rm, realpath, lstat } from "node:fs/promises";
+import { readFile, writeFile, mkdtemp, rm, realpath, lstat, stat } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
 declare const __PKG_VERSION__: string;
@@ -19,6 +19,10 @@ import {
   getSpaceKeyById,
   type ContentType,
   deletePage,
+  deleteBlogPost,
+  assertDeletableBlogPost,
+  getArchiveInfo,
+  pageHasChildren,
   searchContent,
   getVersionStorage,
   listPages,
@@ -88,6 +92,16 @@ import { ConverterError, SHRINKAGE_NOT_CONFIRMED } from "./converter/types.js";
 import { fenceUntrusted, sanitiseTenantText } from "./converter/untrusted-fence.js";
 import { isValidAttachmentFilename } from "./converter/filename-validator.js";
 import { safeWriteFile, findDotSegment } from "../shared/safe-fs.js";
+import {
+  bundleSlug,
+  isWellFormedStorage,
+  inlineMarkerText,
+  writeBundle,
+  verifyBundle,
+  publishBundle,
+  pathExists,
+  type ArchivedComment,
+} from "./archive-bundle.js";
 import { storageToMarkdown } from "./converter/storage-to-md.js";
 import { logMutation, errorRecord, initMutationLog } from "./mutation-log.js";
 import { settleInChunks, DEFAULT_MAX_CONCURRENCY } from "./request-policy.js";
@@ -170,6 +184,8 @@ import {
   batchAuthOutputSchema,
   writeOutputSchema,
   deleteOutputSchema,
+  archiveOutputSchema,
+  batchDeleteOutputSchema,
 } from "./output-schema.js";
 import { planUpdate } from "./converter/update-orchestrator.js";
 import { tokeniseStorage } from "./converter/tokeniser.js";
@@ -1452,7 +1468,7 @@ async function registerTools(server: McpServer, config: Config, registry?: Regis
     "get_page",
     {
       description: withUntrustedNote(
-        "Read a Confluence page or blog post by ID. For a blog URL (/wiki/spaces/<KEY>/blog/<yyyy>/<mm>/<dd>/<id>/<slug>), pass <id>. Blog posts are read-only here: the tools that rewrite the body (update_page, the section, prepend and append tools, revert_page, the draw.io tools, delete_page) accept pages only. For large pages, use headings_only to get the page outline first, then use section to read a specific section, or max_length to limit the response size. " +
+        "Read a Confluence page or blog post by ID. For a blog URL (/wiki/spaces/<KEY>/blog/<yyyy>/<mm>/<dd>/<id>/<slug>), pass <id>. The page-editing tools (update_page, the section, prepend and append tools, revert_page, the draw.io tools, delete_page) accept pages only; for blog posts use update_blog_post and delete_blog_post. For large pages, use headings_only to get the page outline first, then use section to read a specific section, or max_length to limit the response size. " +
         "Note: in Confluence spaces with heading auto-numbering enabled, stored heading text contains the prefix (e.g. `1.2. Section`); the matcher accepts either the prefixed or plain form."
       ),
       inputSchema: {
@@ -1514,7 +1530,7 @@ async function registerTools(server: McpServer, config: Config, registry?: Regis
         withDestructiveWarning(
           "Pre-authorise a batch of destructive Confluence writes. Returns a `batch_token` " +
           "to pass to later `update_page` / `update_page_section` / `update_page_sections` / " +
-          "`delete_page` calls in place of `confirm_token`; ONE user prompt covers the batch. " +
+          "`delete_page` / `delete_blog_post` / `archive_and_delete` calls in place of `confirm_token`; ONE user prompt covers the batch. " +
           "Use it when fanning out destructive writes across pages (sub-agents, bulk refreshes, " +
           "migrations). The token is page-id-scoped: pages outside `page_ids` fall back to the " +
           "per-call confirmation gate.\n\n" +
@@ -1730,7 +1746,7 @@ async function registerTools(server: McpServer, config: Config, registry?: Regis
           `Expires: ${expiresIso}\n` +
           `Audit ID: ${batch.auditId}\n\n` +
           `Pass the batch_token below to subsequent update_page / ` +
-          `update_page_section / update_page_sections / delete_page calls. ` +
+          `update_page_section / update_page_sections / delete_page / delete_blog_post / archive_and_delete calls. ` +
           `Validation failures (wrong page, expired, exhausted, etc.) fall ` +
           `through to the per-call confirmation flow.\n\n` +
           `batch_token: ${batch.token}` + echo;
@@ -2728,6 +2744,690 @@ async function registerTools(server: McpServer, config: Config, registry?: Regis
         }
         logMutation(errorRecord("delete_page", page_id, err));
         return toolErrorWithContext(err, { operation: "delete_page", resource: `page ${page_id}`, profile: config.profile });
+      }
+    }
+  );
+
+  // delete_blog_post — the blog twin of delete_page. Same gates in the same
+  // order; `version` is always required (no legacy opt-out). Moves a
+  // published post to the trash; never purges; refuses drafts.
+  server.registerTool(
+    "delete_blog_post",
+    {
+      description: describeWithLock(
+        withDestructiveWarning(
+          "Delete a published Confluence blog post by ID. The post moves to the space " +
+            "trash, where a space admin can restore it; it is never purged. Drafts are " +
+            "refused (Confluence deletes drafts permanently). Requires the current " +
+            "`version` from your most recent get_page call; refused if the post changed " +
+            "since. For a page, use delete_page.\n\n" +
+            SOFT_CONFIRM_NOTE
+        ),
+        config
+      ),
+      inputSchema: {
+        blog_post_id: z.string().describe("The Confluence blog post ID to delete"),
+        version: z
+          .number()
+          .int()
+          .positive()
+          .describe("The blog post version number from your most recent get_page call."),
+        source: sourceSchema,
+        confirm_token: z
+          .string()
+          .optional()
+          .describe("Soft-confirmation token from a prior SOFT_CONFIRMATION_REQUIRED response. Single-use; bound to this exact blog post version."),
+        batch_token: z
+          .string()
+          .optional()
+          .describe(
+            "Batch authorisation token from a prior authorise_destructive_writes call. " +
+            "Bypasses the per-call confirmation gate when valid for this blog_post_id. " +
+            "Validation failures fall through to the per-call confirm_token / soft-confirm flow."
+          ),
+      },
+      outputSchema: deleteOutputSchema,
+      ...destructiveTool("Delete blog post", { idempotent: true, requiresUserInteraction: true }),
+    },
+    async ({ blog_post_id, version, source, confirm_token, batch_token }) => {
+      const blocked = writeGuard("delete_blog_post", config);
+      if (blocked) return blocked;
+      let batchReservationId: string | undefined;
+      let dispatched = false;
+      try {
+        // F3: space allowlist (A2: resolves a blog post's space).
+        await checkSpaceAllowed({ pageId: blog_post_id });
+        // E2: the delete itself is the destructive operation.
+        const effectiveSource = validateSource(source, ["delete_blog_post"]);
+        // Refuse a page id, a draft or a stale version before anyone is
+        // asked; deleteBlogPost checks again just before the write.
+        await assertDeletableBlogPost(blog_post_id, version);
+
+        const cfg = await getConfig();
+        const cloudId = cfg.sealedCloudId;
+        const diffHash = cloudId ? computeDiffHash("", version) : undefined;
+
+        const batchAttempt = await tryBatchTokenForWrite({
+          batch_token,
+          cloudId,
+          pageId: blog_post_id,
+        });
+        batchReservationId = batchAttempt.batchReservationId;
+
+        if (batchReservationId === undefined) {
+          const tokenResult = await maybeConsumeConfirmToken({
+            confirm_token,
+            tool: "delete_blog_post",
+            cloudId,
+            pageId: blog_post_id,
+            pageVersion: version,
+            diffHash,
+          });
+
+          if (tokenResult === "invalid") {
+            throw new ConverterError(
+              "The confirmation token is no longer valid. Mint a new one by " +
+              "re-calling this tool without confirm_token, ask the user again, " +
+              "then retry with the new token.",
+              "CONFIRMATION_TOKEN_INVALID",
+            );
+          } else if (tokenResult === "no_token") {
+            await gateOperation(server, {
+              tool: "delete_blog_post",
+              summary: `Delete blog post ${blog_post_id} (moves it to the trash)?`,
+              details: {
+                blog_post_id,
+                version,
+                source: effectiveSource,
+              },
+              cloudId,
+              pageId: blog_post_id,
+              pageVersion: version,
+              diffHash,
+            });
+          }
+        }
+
+        writeBudget.consume();
+        dispatched = true;
+        await deleteBlogPost(blog_post_id, version);
+        if (cloudId !== undefined) {
+          invalidateForPage(cloudId, blog_post_id);
+        }
+        logMutation({
+          timestamp: new Date().toISOString(),
+          operation: "delete_blog_post",
+          pageId: blog_post_id,
+          oldVersion: version,
+          source: effectiveSource,
+        });
+        if (batchReservationId !== undefined) {
+          finaliseReservation(batchReservationId);
+        }
+        return {
+          ...toolResult(`Deleted blog post ${blog_post_id} (moved to the trash)` + echo),
+          structuredContent: {
+            kind: "deleted" as const,
+            page_id: blog_post_id,
+            last_version: version,
+          },
+        };
+      } catch (err) {
+        if (batchReservationId !== undefined && !dispatched) {
+          refundReservation(batchReservationId);
+        }
+        if (err instanceof SoftConfirmationRequiredError) {
+          return formatSoftConfirmationResult(err, { pageId: blog_post_id });
+        }
+        logMutation(errorRecord("delete_blog_post", blog_post_id, err));
+        return toolErrorWithContext(err, { operation: "delete_blog_post", resource: `blog post ${blog_post_id}`, profile: config.profile });
+      }
+    }
+  );
+
+  // archive_and_delete — write a local archive bundle of a page or blog
+  // post, verify it, then move the content to the trash. Same gates as
+  // delete_page / delete_blog_post. Any failure before the delete leaves the
+  // content untouched; a failed delete keeps the bundle and says so.
+  server.registerTool(
+    "archive_and_delete",
+    {
+      description: describeWithLock(
+        withDestructiveWarning(
+          "Archive a page or blog post to a local folder, then delete it (it moves to the " +
+            "trash; never purged). The folder `<output_dir>/<slug>/` gets storage.xhtml " +
+            "(lossless body), post.md (readable), comments.md, attachments/ and metadata.json " +
+            "(with a SHA-256 for every file). The bundle is verified before anything is " +
+            "deleted; if anything fails, nothing is deleted. Requires the current `version` " +
+            "from your most recent get_page call. `output_dir` must already exist, under the " +
+            "working directory and outside dot-directories. Refuses drafts, pages with child " +
+            "pages, and attachments over the download size limit.\n\n" +
+            SOFT_CONFIRM_NOTE
+        ),
+        config
+      ),
+      inputSchema: {
+        content_id: z.string().describe("The page or blog post ID (detected automatically)"),
+        version: z
+          .number()
+          .int()
+          .positive()
+          .describe("The version number from your most recent get_page call."),
+        output_dir: z
+          .string()
+          .min(1)
+          .describe(
+            "Existing local directory under the working directory. The bundle is written to " +
+              "a new subfolder named from the title and ID; it must not exist yet."
+          ),
+        source: sourceSchema,
+        confirm_token: z
+          .string()
+          .optional()
+          .describe("Soft-confirmation token from a prior SOFT_CONFIRMATION_REQUIRED response. Single-use; bound to this content version and bundle path."),
+        batch_token: z
+          .string()
+          .optional()
+          .describe(
+            "Batch authorisation token from a prior authorise_destructive_writes call. " +
+            "Bypasses the per-call confirmation gate when valid for this content_id."
+          ),
+      },
+      outputSchema: archiveOutputSchema,
+      ...destructiveTool("Archive and delete", { requiresUserInteraction: true }),
+    },
+    async ({ content_id, version, output_dir, source, confirm_token, batch_token }) => {
+      const blocked = writeGuard("archive_and_delete", config);
+      if (blocked) return blocked;
+      let batchReservationId: string | undefined;
+      let dispatched = false;
+      let partialDir: string | undefined;
+      let bundleBuilt = false;
+      try {
+        // --- Checks that need no prompt and write nothing -----------------
+        await checkSpaceAllowed({ pageId: content_id });
+        const effectiveSource = validateSource(source, ["archive_and_delete"]);
+        const type = await resolveContentType(content_id);
+        const info = await getArchiveInfo(content_id, type, true);
+        const what = type === "blogpost" ? "blog post" : "page";
+        if (info.status !== "current") {
+          throw new Error(
+            info.status === "draft"
+              ? `${content_id} is an unpublished draft; archive_and_delete only archives published content. Nothing was written or deleted.`
+              : `${content_id} is not published (status: ${info.status ?? "unknown"}). Nothing was written or deleted.`
+          );
+        }
+        const current = info.version?.number;
+        if (current === undefined) {
+          throw new Error(`Could not read the current version of ${what} ${content_id}. Nothing was written or deleted.`);
+        }
+        if (current !== version) {
+          throw new ConfluenceConflictError(content_id, { currentVersion: current, attemptedVersion: version });
+        }
+        if (type === "page" && (await pageHasChildren(content_id))) {
+          throw new Error(
+            `Page ${content_id} has child pages. Deleting it would re-parent them, so ` +
+              `archive_and_delete refuses. Archive or move the children first. Nothing was written or deleted.`
+          );
+        }
+        const storage = info.body?.storage?.value ?? "";
+        if (!isWellFormedStorage(storage)) {
+          throw new Error(
+            `The body of ${what} ${content_id} is empty or not well-formed storage XHTML, so it ` +
+              `cannot be archived losslessly. Nothing was written or deleted.`
+          );
+        }
+
+        // Output location: an existing directory under cwd, no dot segments.
+        const cwd = await realpath(process.cwd());
+        let outDir: string;
+        try {
+          outDir = await realpath(resolve(output_dir));
+        } catch {
+          throw new Error(`output_dir does not exist: ${output_dir}. Create it first. Nothing was written or deleted.`);
+        }
+        if (!(await stat(outDir)).isDirectory()) {
+          throw new Error(`output_dir is not a directory: ${outDir}. Nothing was written or deleted.`);
+        }
+        if (outDir !== cwd && !outDir.startsWith(cwd + sep)) {
+          throw new Error(`output_dir must be under the working directory (${cwd}). Got: ${outDir}. Nothing was written or deleted.`);
+        }
+        const dotSegment = findDotSegment(outDir, cwd);
+        if (dotSegment !== undefined) {
+          throw new Error(
+            `output_dir must not be inside a dot-directory (found "${dotSegment.slice(0, 64)}"). Nothing was written or deleted.`
+          );
+        }
+        const slug = bundleSlug(info.title, content_id);
+        const finalDir = join(outDir, slug);
+        partialDir = join(outDir, `${slug}.partial`);
+        if (dirname(finalDir) !== outDir || dirname(partialDir) !== outDir) {
+          throw new Error("The bundle path escapes output_dir. Nothing was written or deleted.");
+        }
+        if (await pathExists(finalDir)) {
+          partialDir = undefined;
+          throw new Error(`The bundle folder already exists: ${finalDir}. Nothing was written or deleted.`);
+        }
+        if (await pathExists(partialDir)) {
+          const leftover = partialDir;
+          partialDir = undefined;
+          throw new Error(
+            `A partial bundle from an earlier attempt exists: ${leftover}. Inspect and remove it, then retry. Nothing was written or deleted.`
+          );
+        }
+
+        // Attachments: the full current list, each within the download limit.
+        const ATTACHMENT_CAP = 500;
+        const attachments = await getAttachments(content_id, ATTACHMENT_CAP, { contentType: type });
+        if (attachments.length >= ATTACHMENT_CAP) {
+          throw new Error(`${what} ${content_id} has ${ATTACHMENT_CAP} or more attachments; archive_and_delete handles fewer. Nothing was written or deleted.`);
+        }
+        const tooBig = attachments.find((a) => (a.extensions?.fileSize ?? 0) > MAX_ATTACHMENT_DOWNLOAD_BYTES);
+        if (tooBig) {
+          throw new Error(
+            `Attachment ${tooBig.id} is over the ${MAX_ATTACHMENT_DOWNLOAD_BYTES}-byte download limit. Nothing was written or deleted.`
+          );
+        }
+
+        let spaceKey: string | undefined;
+        try {
+          spaceKey = info.spaceId !== undefined ? await getSpaceKeyById(info.spaceId) : undefined;
+        } catch {
+          spaceKey = undefined;
+        }
+
+        // --- Confirmation ---------------------------------------------------
+        const cfg = await getConfig();
+        const cloudId = cfg.sealedCloudId;
+        const diffHash = cloudId ? computeDiffHash(`archive_and_delete\n${finalDir}`, version) : undefined;
+        const batchAttempt = await tryBatchTokenForWrite({ batch_token, cloudId, pageId: content_id });
+        batchReservationId = batchAttempt.batchReservationId;
+        if (batchReservationId === undefined) {
+          const tokenResult = await maybeConsumeConfirmToken({
+            confirm_token,
+            tool: "archive_and_delete",
+            cloudId,
+            pageId: content_id,
+            pageVersion: version,
+            diffHash,
+          });
+          if (tokenResult === "invalid") {
+            throw new ConverterError(
+              "The confirmation token is no longer valid. Mint a new one by " +
+              "re-calling this tool without confirm_token, ask the user again, " +
+              "then retry with the new token.",
+              "CONFIRMATION_TOKEN_INVALID",
+            );
+          } else if (tokenResult === "no_token") {
+            const where = spaceKey !== undefined ? ` in space ${spaceKey}` : "";
+            await gateOperation(server, {
+              tool: "archive_and_delete",
+              summary:
+                `Archive ${what} ${content_id} ${promptTitle(info.title)}${where} (version ${version}, ` +
+                `${attachments.length} attachment${attachments.length === 1 ? "" : "s"}) to ${finalDir}, ` +
+                `then delete it (moves to the trash)?`,
+              details: {
+                content_id,
+                type,
+                version,
+                bundle_path: finalDir,
+                source: effectiveSource,
+              },
+              cloudId,
+              pageId: content_id,
+              pageVersion: version,
+              diffHash,
+            });
+          }
+        }
+
+        // --- Build and verify the bundle ------------------------------------
+        const fetchComments = async (list: CommentData[], kind: "footer" | "inline", depth: number, anchors?: Map<string, string>): Promise<ArchivedComment[]> => {
+          const out: ArchivedComment[] = [];
+          for (const c of list) {
+            const replies = depth < 5 ? await getCommentReplies(c.id, kind) : [];
+            if (replies.length >= 250) throw new Error(`Comment ${c.id} has too many replies to archive in full. Nothing was deleted.`);
+            const ref = c.properties?.["inline-marker-ref"] ?? c.properties?.inlineMarkerRef;
+            const selection =
+              c.properties?.["inline-original-selection"] ?? c.properties?.inlineOriginalSelection;
+            const anchor = anchors ? (selection ?? (ref !== undefined ? anchors.get(ref) : undefined) ?? "(highlighted passage not available)") : undefined;
+            out.push({
+              id: c.id,
+              ...(c.version?.authorId !== undefined ? { author_id: c.version.authorId } : {}),
+              ...(c.version?.createdAt !== undefined ? { created_at: c.version.createdAt } : {}),
+              ...(c.status !== undefined ? { status: c.status } : {}),
+              ...(c.resolutionStatus !== undefined ? { resolution: c.resolutionStatus } : {}),
+              ...(anchor !== undefined && depth === 0 ? { anchor_text: anchor } : {}),
+              body_markdown: toMarkdownView(c.body?.storage?.value ?? ""),
+              replies: await fetchComments(replies, kind, depth + 1),
+            });
+          }
+          return out;
+        };
+        const footerRaw = await getFooterComments(content_id, 250, type);
+        const inlineRaw = await getInlineComments(content_id, "all", 250, type);
+        if (footerRaw.length >= 250 || inlineRaw.length >= 250) {
+          throw new Error(`${what} ${content_id} has too many comments to archive in full. Nothing was written or deleted.`);
+        }
+        const footer = await fetchComments(footerRaw, "footer", 0);
+        const inline = await fetchComments(inlineRaw, "inline", 0, inlineMarkerText(storage));
+        const labels = (await getLabels(content_id, type)).map((l) => (l.prefix === "global" ? l.name : `${l.prefix}:${l.name}`));
+        // What the bundle captured besides the body. Adding a comment, an
+        // attachment or a label does not change the content version, so the
+        // pre-delete check compares this too.
+        const fingerprint = async (): Promise<string> =>
+          JSON.stringify({
+            attachments: (await getAttachments(content_id, ATTACHMENT_CAP, { contentType: type }))
+              .map((a) => `${a.id}:${a.version?.number ?? "?"}`)
+              .sort(),
+            footer: (await getFooterComments(content_id, 250, type)).map((c) => `${c.id}:${c.version?.number ?? "?"}`).sort(),
+            inline: (await getInlineComments(content_id, "all", 250, type)).map((c) => `${c.id}:${c.version?.number ?? "?"}:${c.resolutionStatus ?? ""}`).sort(),
+            labels: (await getLabels(content_id, type)).map((l) => `${l.prefix}:${l.name}`).sort(),
+          });
+        const capturedFingerprint = JSON.stringify({
+          attachments: attachments.map((a) => `${a.id}:${a.version?.number ?? "?"}`).sort(),
+          footer: footerRaw.map((c) => `${c.id}:${c.version?.number ?? "?"}`).sort(),
+          inline: inlineRaw.map((c) => `${c.id}:${c.version?.number ?? "?"}:${c.resolutionStatus ?? ""}`).sort(),
+          labels: (await getLabels(content_id, type)).map((l) => `${l.prefix}:${l.name}`).sort(),
+        });
+        const base = info._links?.base ?? `${cfg.url.replace(/\/+$/, "")}/wiki`;
+        const sourceUrl = info._links?.webui ? `${base}${info._links.webui}` : undefined;
+
+        bundleBuilt = true; // from here on, partialDir may exist on disk
+        await writeBundle(
+          partialDir,
+          {
+            id: content_id,
+            type,
+            title: info.title,
+            status: info.status,
+            ...(info.spaceId !== undefined ? { spaceId: info.spaceId } : {}),
+            ...(spaceKey !== undefined ? { spaceKey } : {}),
+            ...(info.parentId ? { parentId: info.parentId } : {}),
+            ...(info.authorId !== undefined ? { authorId: info.authorId } : {}),
+            ...(info.createdAt !== undefined ? { createdAt: info.createdAt } : {}),
+            ...(info.version?.createdAt !== undefined ? { updatedAt: info.version.createdAt } : {}),
+            ...(info.version?.authorId !== undefined ? { updatedBy: info.version.authorId } : {}),
+            version,
+            labels,
+            ...(sourceUrl !== undefined ? { sourceUrl } : {}),
+            archivedAt: new Date().toISOString(),
+            storage,
+            markdown: toMarkdownView(storage),
+            footer,
+            inline,
+            attachments: attachments.map((a) => ({
+              id: a.id,
+              title: a.title,
+              ...(a.extensions?.mediaType !== undefined ? { mediaType: a.extensions.mediaType } : {}),
+              ...(a.extensions?.fileSize !== undefined ? { size: a.extensions.fileSize } : {}),
+              ...(a.version?.number !== undefined ? { version: a.version.number } : {}),
+            })),
+          },
+          async (id) => downloadAttachmentBytes(await getAttachmentMetadata(id))
+        );
+        const verified = await verifyBundle(partialDir, {
+          id: content_id,
+          version,
+          storage,
+          expectedAttachments: attachments.length,
+        });
+        await publishBundle(partialDir, finalDir);
+        partialDir = undefined;
+
+        // --- Delete, only if the content still matches the bundle -----------
+        const after = await getArchiveInfo(content_id, type, false);
+        const sameSurroundings = (await fingerprint()) === capturedFingerprint;
+        if (after.version?.number !== version || after.status !== "current" || !sameSurroundings) {
+          return toolError(
+            new Error(
+              `The bundle was written and verified at ${finalDir}, but ${what} ${content_id} changed ` +
+                `while it was being archived (now version ${after.version?.number ?? "unknown"}, ` +
+                `status ${after.status ?? "unknown"}` +
+                `${sameSurroundings ? "" : "; its attachments, top-level comments or labels changed"}). ` +
+                `The bundle is stale, so nothing was deleted.`
+            )
+          );
+        }
+        writeBudget.consume();
+        dispatched = true;
+        try {
+          if (type === "blogpost") await deleteBlogPost(content_id, version);
+          else await deletePage(content_id, version);
+        } catch (deleteErr) {
+          logMutation(errorRecord("archive_and_delete", content_id, deleteErr));
+          const reason = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
+          return toolError(
+            new Error(
+              `The bundle was written and verified at ${finalDir}, and is kept. ` +
+                `The delete failed: ${reason}`
+            )
+          );
+        }
+        if (cloudId !== undefined) invalidateForPage(cloudId, content_id);
+        logMutation({
+          timestamp: new Date().toISOString(),
+          operation: "archive_and_delete",
+          pageId: content_id,
+          oldVersion: version,
+          source: effectiveSource,
+        });
+        if (batchReservationId !== undefined) finaliseReservation(batchReservationId);
+        return {
+          ...toolResult(
+            `Archived ${what} ${content_id} to ${finalDir} (${verified.fileCount} files, ` +
+              `${attachments.length} attachment${attachments.length === 1 ? "" : "s"}, ` +
+              `metadata.json SHA-256 ${verified.metadataSha256}), then moved it to the trash.` + echo
+          ),
+          structuredContent: {
+            kind: "archived_and_deleted" as const,
+            page_id: content_id,
+            content_type: type,
+            title: info.title,
+            last_version: version,
+            bundle_path: finalDir,
+            metadata_sha256: verified.metadataSha256,
+            file_count: verified.fileCount,
+            attachment_count: attachments.length,
+            disposition: "trashed" as const,
+          },
+        };
+      } catch (err) {
+        if (batchReservationId !== undefined && !dispatched) refundReservation(batchReservationId);
+        if (err instanceof SoftConfirmationRequiredError) {
+          return formatSoftConfirmationResult(err, { pageId: content_id });
+        }
+        logMutation(errorRecord("archive_and_delete", content_id, err));
+        if (bundleBuilt && partialDir !== undefined) {
+          const reason = err instanceof Error ? err.message : String(err);
+          return toolError(
+            new Error(
+              `Archiving failed, so nothing was deleted: ${reason} The incomplete bundle is left at ` +
+                `${partialDir} for inspection; remove it before retrying.`
+            )
+          );
+        }
+        return toolErrorWithContext(err, { operation: "archive_and_delete", resource: `content ${content_id}`, profile: config.profile });
+      }
+    }
+  );
+
+  // delete_pages — delete several pages and/or blog posts after ONE
+  // confirmation. Exists because delete_page / delete_blog_post force a
+  // client approval prompt on every call (requiresUserInteraction), which a
+  // batch_token cannot lift. Every item is checked before the prompt; any
+  // problem refuses the whole batch with nothing deleted.
+  server.registerTool(
+    "delete_pages",
+    {
+      description: describeWithLock(
+        withDestructiveWarning(
+          "Delete up to 50 pages and/or published blog posts with ONE confirmation. Each " +
+            "item needs the `version` from your most recent get_page call. Every item is " +
+            "checked first (exists, type, published, version, space scope); if any check " +
+            "fails, nothing is deleted. The prompt lists every ID, title, type, space and " +
+            "version. Items then move to the trash one by one, each re-checked just before " +
+            "its delete; the result reports each item. Never purges. Use delete_page for a " +
+            "single page.\n\n" +
+            SOFT_CONFIRM_NOTE
+        ),
+        config
+      ),
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              content_id: z.string().describe("Page or blog post ID (type detected automatically)"),
+              version: z.number().int().positive().describe("Version from your most recent get_page call"),
+            })
+          )
+          .min(1)
+          .max(50)
+          .describe("The pages and blog posts to delete. 1..50 entries, each ID at most once."),
+        source: sourceSchema,
+        confirm_token: z
+          .string()
+          .optional()
+          .describe("Soft-confirmation token from a prior SOFT_CONFIRMATION_REQUIRED response. Single-use; bound to this exact list of IDs and versions."),
+      },
+      outputSchema: batchDeleteOutputSchema,
+      ...destructiveTool("Delete pages", { requiresUserInteraction: true }),
+    },
+    async ({ items, source, confirm_token }) => {
+      const blocked = writeGuard("delete_pages", config);
+      if (blocked) return blocked;
+      const SYNTH_ID = "__delete_pages_batch__";
+      try {
+        const effectiveSource = validateSource(source, ["delete_pages"]);
+        const ids = items.map((i) => i.content_id);
+        if (new Set(ids).size !== ids.length) {
+          throw new Error("delete_pages: each content_id may appear only once. Nothing was deleted.");
+        }
+
+        // --- Check every item before anyone is asked ------------------------
+        type Planned = { id: string; version: number; type: ContentType; title: string; spaceKey?: string };
+        const planned: Planned[] = [];
+        const problems: string[] = [];
+        for (const { content_id, version } of items) {
+          try {
+            await checkSpaceAllowed({ pageId: content_id });
+            const type = await resolveContentType(content_id);
+            if (type === "blogpost") {
+              await assertDeletableBlogPost(content_id, version);
+            }
+            const info = await getArchiveInfo(content_id, type, false);
+            if (type === "page") {
+              const current = info.version?.number;
+              if (current === undefined) throw new Error("its current version could not be read");
+              if (current !== version) {
+                throw new ConfluenceConflictError(content_id, { currentVersion: current, attemptedVersion: version });
+              }
+            }
+            let spaceKey: string | undefined;
+            try {
+              spaceKey = info.spaceId !== undefined ? await getSpaceKeyById(info.spaceId) : undefined;
+            } catch {
+              spaceKey = undefined;
+            }
+            planned.push({ id: content_id, version, type, title: info.title, ...(spaceKey !== undefined ? { spaceKey } : {}) });
+          } catch (err) {
+            problems.push(`${content_id}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (problems.length > 0) {
+          throw new Error(
+            `delete_pages refused the whole batch; nothing was deleted. Fix or drop these items and retry:\n- ` +
+              problems.join("\n- ")
+          );
+        }
+        // Refuse up front rather than stop half-way through the batch.
+        writeBudget.check(planned.length);
+
+        // --- One confirmation for the batch ---------------------------------
+        const cfg = await getConfig();
+        const cloudId = cfg.sealedCloudId;
+        const diffHash = cloudId
+          ? computeDiffHash(
+              `delete_pages\n${planned.map((p) => `${p.id}:${p.version}`).sort().join("\n")}`,
+              1
+            )
+          : undefined;
+        const tokenResult = await maybeConsumeConfirmToken({
+          confirm_token,
+          tool: "delete_pages",
+          cloudId,
+          pageId: SYNTH_ID,
+          pageVersion: 1,
+          diffHash,
+        });
+        if (tokenResult === "invalid") {
+          throw new ConverterError(
+            "The confirmation token is no longer valid. Mint a new one by " +
+            "re-calling this tool without confirm_token, ask the user again, " +
+            "then retry with the new token.",
+            "CONFIRMATION_TOKEN_INVALID",
+          );
+        } else if (tokenResult === "no_token") {
+          const lines = planned.map(
+            (p) =>
+              `${p.id} ${promptTitle(p.title)} (${p.type === "blogpost" ? "blog post" : "page"}` +
+              `${p.spaceKey !== undefined ? `, space ${p.spaceKey}` : ""}, version ${p.version})`
+          );
+          await gateOperation(server, {
+            tool: "delete_pages",
+            summary:
+              `Delete ${planned.length} item${planned.length === 1 ? "" : "s"} (they move to the trash)? ` +
+              lines.join("; "),
+            details: {
+              count: planned.length,
+              ids: planned.map((p) => p.id).join(","),
+              source: effectiveSource,
+            },
+            cloudId,
+            pageId: SYNTH_ID,
+            pageVersion: 1,
+            diffHash,
+          });
+        }
+
+        // --- Delete, one by one ---------------------------------------------
+        const deleted: { id: string; type: ContentType; last_version: number }[] = [];
+        const failed: { id: string; error: string }[] = [];
+        for (const p of planned) {
+          try {
+            writeBudget.consume();
+            if (p.type === "blogpost") await deleteBlogPost(p.id, p.version);
+            else await deletePage(p.id, p.version);
+            if (cloudId !== undefined) invalidateForPage(cloudId, p.id);
+            logMutation({
+              timestamp: new Date().toISOString(),
+              operation: "delete_pages",
+              pageId: p.id,
+              oldVersion: p.version,
+              source: effectiveSource,
+            });
+            deleted.push({ id: p.id, type: p.type, last_version: p.version });
+          } catch (err) {
+            logMutation(errorRecord("delete_pages", p.id, err));
+            failed.push({ id: p.id, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        const text =
+          `Deleted ${deleted.length} of ${planned.length} (moved to the trash).` +
+          (deleted.length > 0 ? `\nDeleted: ${deleted.map((d) => d.id).join(", ")}` : "") +
+          (failed.length > 0
+            ? `\nNot deleted:\n${failed.map((f) => `- ${f.id}: ${f.error}`).join("\n")}`
+            : "");
+        return {
+          ...toolResult(text + echo),
+          ...(failed.length > 0 ? { isError: true } : {}),
+          structuredContent: { kind: "deleted_batch" as const, deleted, failed },
+        };
+      } catch (err) {
+        if (err instanceof SoftConfirmationRequiredError) {
+          return formatSoftConfirmationResult(err, { pageId: SYNTH_ID });
+        }
+        return toolErrorWithContext(err, { operation: "delete_pages", resource: `${items.length} items`, profile: config.profile });
       }
     }
   );

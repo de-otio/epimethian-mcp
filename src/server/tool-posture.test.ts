@@ -25,10 +25,10 @@ describe("registeredToolsFor", () => {
     );
   });
 
-  it("gateway, read-write: every known tool the gateway can serve (28)", () => {
+  it("gateway, read-write: every known tool the gateway can serve (30)", () => {
     const hidden = new Set(unavailableToolsFor("gateway"));
     expect(registeredToolsFor("gateway", "read-write")).toEqual(KNOWN_TOOLS.filter((t) => !hidden.has(t)));
-    expect(registeredToolsFor("gateway", "read-write")).toHaveLength(28);
+    expect(registeredToolsFor("gateway", "read-write")).toHaveLength(30);
   });
 
   it("site: read-write is every known tool; read-only drops exactly the write tools", () => {

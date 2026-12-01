@@ -158,6 +158,7 @@ The gateway serves only the v2 API. Tools that need the v1 API are **not registe
 | `get_attachments`, `get_labels` | yes | yes |
 | `add_attachment`, `add_drawio_diagram`, `update_drawio_diagram` | yes | **not available** |
 | `download_attachment` | yes | **not available** (until a gateway download path is confirmed) |
+| `archive_and_delete` (it downloads attachments) | yes | **not available** |
 | `add_label`, `remove_label` | yes | **not available** |
 | `get_page_status`, `set_page_status`, `remove_page_status` | yes | **not available** |
 | `search_pages`, `resolve_page_link`, `get_recent_changes` (CQL search) | yes | **not available** |

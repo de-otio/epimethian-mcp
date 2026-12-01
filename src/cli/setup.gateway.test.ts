@@ -286,14 +286,14 @@ describe("tool list printed after gateway setup", () => {
     const out = logs.join("\n");
     expect(out).toContain("Available tools in gateway mode, read-only (14):");
     expect(listedAfter(out, /^Available tools in gateway mode, read-only/).sort()).toEqual([...READ_ONLY_GATEWAY].sort());
-    expect(out).not.toMatch(/Available tools in gateway mode \(28\)/);
+    expect(out).not.toMatch(/Available tools in gateway mode \(30\)/);
   });
 
-  it("read-write: the 28 gateway tools", async () => {
+  it("read-write: the 30 gateway tools", async () => {
     answers("y", "y", "", "2");
     await runSetup("gw-test");
     const out = logs.join("\n");
-    expect(out).toContain("Available tools in gateway mode, read-write (28):");
+    expect(out).toContain("Available tools in gateway mode, read-write (30):");
     expect(listedAfter(out, /^Available tools in gateway mode, read-write/)).toContain("update_page");
   });
 
@@ -303,7 +303,7 @@ describe("tool list printed after gateway setup", () => {
     const out = logs.join("\n");
     expect(out).toContain("Available tools in gateway mode depend on the startup probe (posture: detect).");
     expect(out).toContain("Always (14):");
-    expect(out).toMatch(/Only if the probe finds the token can write \(14 more\): .*update_page/);
+    expect(out).toMatch(/Only if the probe finds the token can write \(16 more\): .*update_page/);
   });
 });
 

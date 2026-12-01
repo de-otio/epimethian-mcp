@@ -197,6 +197,71 @@ export const deleteOutputSchema = z.object({
 });
 
 /**
+ * Success arm of `archive_and_delete`: the bundle was written and verified,
+ * then the content was moved to the trash.
+ */
+export const archivedArm = z.object({
+  kind: z.literal("archived_and_deleted"),
+  page_id: z.string().min(1),
+  content_type: z.enum(["page", "blogpost"]),
+  title: z.string(),
+  last_version: z.number().int().positive(),
+  bundle_path: z.string().min(1),
+  metadata_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  file_count: z.number().int().nonnegative(),
+  attachment_count: z.number().int().nonnegative(),
+  disposition: z.literal("trashed"),
+});
+
+/**
+ * Output schema for `archive_and_delete`: the success arm or a soft
+ * confirmation. Failures (nothing deleted, or bundle kept but delete failed)
+ * are tool errors with text only. Loose `z.object`, as writeOutputSchema.
+ */
+export const archiveOutputSchema = z.object({
+  kind: z.enum(["archived_and_deleted", "confirmation_required"]),
+  page_id: z.string().min(1),
+  content_type: z.enum(["page", "blogpost"]).optional(),
+  title: z.string().optional(),
+  last_version: z.number().int().positive().optional(),
+  bundle_path: z.string().min(1).optional(),
+  metadata_sha256: z.string().optional(),
+  file_count: z.number().int().nonnegative().optional(),
+  attachment_count: z.number().int().nonnegative().optional(),
+  disposition: z.literal("trashed").optional(),
+  confirm_token: z.string().min(1).optional(),
+  audit_id: z.string().min(1).optional(),
+  expires_at: z.string().min(1).optional(),
+  human_summary: z.string().optional(),
+  deletion_summary: deletionSummarySchema.optional(),
+});
+
+/**
+ * Output schema for `delete_pages`: per-item outcomes, or a soft
+ * confirmation for the whole batch (`page_id` is then a synthetic batch
+ * marker). Loose `z.object`, as writeOutputSchema.
+ */
+export const batchDeleteOutputSchema = z.object({
+  kind: z.enum(["deleted_batch", "confirmation_required"]),
+  page_id: z.string().min(1).optional(),
+  deleted: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        type: z.enum(["page", "blogpost"]),
+        last_version: z.number().int().positive(),
+      })
+    )
+    .optional(),
+  failed: z.array(z.object({ id: z.string().min(1), error: z.string() })).optional(),
+  confirm_token: z.string().min(1).optional(),
+  audit_id: z.string().min(1).optional(),
+  expires_at: z.string().min(1).optional(),
+  human_summary: z.string().optional(),
+  deletion_summary: deletionSummarySchema.optional(),
+});
+
+/**
  * Successful batch-authorisation arm — emitted when
  * `authorise_destructive_writes` mints a batch token (v6.8.0).
  *

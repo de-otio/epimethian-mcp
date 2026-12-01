@@ -1,6 +1,6 @@
 # Tools Reference
 
-The Epimethian MCP server provides **41 tools** for managing Confluence pages, blog posts, spaces, attachments, labels, diagrams, comments, content status badges, and version history. All tools return plain text output suitable for AI consumption.
+The Epimethian MCP server provides **44 tools** for managing Confluence pages, blog posts, spaces, attachments, labels, diagrams, comments, content status badges, and version history. All tools return plain text output suitable for AI consumption.
 
 _Last updated: 2026-10-15 — v7.4.1_
 
@@ -8,7 +8,7 @@ Every tool declares a title and the annotation hints `readOnlyHint`, `destructiv
 
 **Untrusted-content fence.** Text read from Confluence (page bodies, titles, search results, comments) is wrapped in a fence the agent must not treat as instructions. Within the fence, text is Unicode-normalised (NFKC) and zero-width, bidirectional and control characters are removed.
 
-**Gateway mode.** A profile set up with a scoped API token (see [Installation](installation.md#gateway-mode-scoped-api-tokens)) registers 28 of the 41 tools (14 with the read-only posture). `search_pages`, `resolve_page_link`, `get_recent_changes`, `lookup_user`, `add_attachment`, `add_drawio_diagram`, `update_drawio_diagram`, `download_attachment`, `add_label`, `remove_label`, `get_page_status`, `set_page_status` and `remove_page_status` need the v1 API and are not registered; the server's instructions name them. The attribution label and the AI-edited badge are skipped without a warning.
+**Gateway mode.** A profile set up with a scoped API token (see [Installation](installation.md#gateway-mode-scoped-api-tokens)) registers 30 of the 44 tools (14 with the read-only posture). `search_pages`, `resolve_page_link`, `get_recent_changes`, `lookup_user`, `add_attachment`, `add_drawio_diagram`, `update_drawio_diagram`, `download_attachment`, `add_label`, `remove_label`, `get_page_status`, `set_page_status`, `remove_page_status` and `archive_and_delete` need the v1 API and are not registered; the server's instructions name them. The attribution label and the AI-edited badge are skipped without a warning.
 
 **Network behaviour.** Requests time out (30 s reads, 60 s writes, 120 s transfers; scaled by `EPIMETHIAN_HTTP_TIMEOUT_MS`, clamped to 5-300 s for reads). `GET` and `HEAD` are retried up to 3 attempts on 429 and 503, honouring `Retry-After` up to 60 s. At most 6 requests run at once. A write that times out or fails after being sent has an unknown outcome, and further `version: "current"` writes to that page are refused until you read it again.
 
@@ -257,6 +257,22 @@ Does **not** accept `version: "current"` — this tool uses optimistic locking a
 
 ---
 
+### `delete_pages`
+
+Deletes up to 50 pages and/or published blog posts after **one** confirmation. `delete_page` and `delete_blog_post` make Claude Code ask on every call (they set `requiresUserInteraction`, and a `batch_token` cannot lift that); this tool asks once for the whole list.
+
+1. Every item is checked first: space allowlist, type (detected), published (blog drafts refused), version. Duplicate IDs and `source: "chained_tool_output"` are refused. If any item fails, **the whole batch is refused** and nothing is deleted; the error lists each problem. The write budget must cover the whole batch.
+2. One prompt lists every ID, title, type, space and version. A `confirm_token` is bound to the exact list of IDs and versions, and the confirmed call runs every check again.
+3. Items move to the trash one by one, each version re-checked just before its delete. An item that fails is reported and the rest continue; the result lists `deleted` and `failed`, and is an error if anything failed. Never purges.
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `items` | array of `{content_id, version}` | Yes | 1–50 pages or blog posts, each ID once |
+| `source` | string | No | As for `delete_page`. Treated as destructive unconditionally. |
+| `confirm_token` | string | No | Soft-confirmation token for this exact list |
+
+---
+
 ### `list_pages`
 
 Lists pages in a space.
@@ -444,6 +460,65 @@ Updates a blog post through the same pipeline as `update_page`: the content-safe
 | `confirm_token` | string | No | Soft-confirmation token from a prior `SOFT_CONFIRMATION_REQUIRED` response. Bound to the post, its version, the title, the body and whether the call publishes. |
 
 A draft stays a draft unless `publish: true` is passed, and stays at version 1 (see [Blog posts](#blog-posts)). The result reports the version Confluence returned. There is no `batch_token` parameter.
+
+### `delete_blog_post`
+
+Deletes a published blog post. The post moves to the space **trash**, where a space admin can restore it; it is never purged (the tool sends no `purge` parameter). The same gates as `delete_page` apply: the space allowlist, `source: "chained_tool_output"` refused, the version check, confirmation (or a `batch_token`), the write budget and the mutation log.
+
+The type, status and version are checked before anyone is asked to confirm, and again just before the delete. Refused, with nothing deleted:
+
+- a **page** ID (the error names it as a page and points to `delete_page`; `delete_page` given a blog post ID points here);
+- a **draft** (Confluence deletes drafts permanently, without the trash);
+- a post already in the trash, or in any other state;
+- a stale `version`.
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `blog_post_id` | string | Yes | Numeric blog post ID |
+| `version` | number | Yes | Version from your most recent `get_page` call. No `"current"` and no legacy opt-out. |
+| `source` | string | No | As for `delete_page`. Treated as destructive unconditionally. |
+| `confirm_token` | string | No | Soft-confirmation token from a prior `SOFT_CONFIRMATION_REQUIRED` response. Bound to the post and its version. |
+| `batch_token` | string | No | From `authorise_destructive_writes`, when the post's ID is in its `page_ids`. |
+
+**Warning:** This operation is gated. Clients that support elicitation prompt the user before it runs.
+
+### `archive_and_delete`
+
+Writes a local archive bundle of a page or blog post, verifies it, and only then deletes the content (it moves to the trash; never purged). The type is detected from the ID. Not available in gateway mode, because it downloads attachments.
+
+The bundle is a new folder `<output_dir>/<slug>/`, where the slug is the title reduced to `[a-z0-9-]` (at most 60 characters) followed by the content ID:
+
+| File | Content |
+|------|---------|
+| `storage.xhtml` | The body in storage format, exactly as read. The lossless copy; with the attachments it is enough to re-create the content. |
+| `post.md` | A readable Markdown view. Lossy; macros it cannot convert are left as visible placeholders. |
+| `comments.md` | Footer and inline comments with replies, author account ID, date and resolution; inline comments keep the highlighted passage. |
+| `attachments/` | The current version of every attachment, under its own filename (or `<attachment id>.bin` when the name is unsafe or taken). |
+| `metadata.json` | ID, type, title, status, space, parent, author, created/updated, version, labels, source URL, `archived_at`, the attachment list, comment counts, the pages pulled in by include/excerpt-include macros (`included_content`), what the bundle leaves out (`not_included`: attachment and page version history, likes, restrictions, included pages' content), and a SHA-256 and size for every other file. |
+
+Order of operations:
+
+1. **Checks, before any prompt or write.** Space allowlist; `source: "chained_tool_output"` refused; the content is published and at `version`; a page has no child pages (deleting it would re-parent them); the body is non-empty, well-formed storage; `output_dir` exists, is under the working directory and outside dot-directories; neither the bundle folder nor a leftover `<slug>.partial` exists; fewer than 500 attachments, each within the download size limit; fewer than 250 footer and 250 inline comments.
+2. **Confirmation** (or a `batch_token`). The prompt names the type, ID, title, space, version, attachment count and bundle path. A `confirm_token` is bound to the version and the bundle path.
+3. **Build** the bundle in `<slug>.partial/` (every file created exclusively, never through a symlink).
+4. **Verify**: every file matches its size and SHA-256 in `metadata.json`, no unlisted file is present, `storage.xhtml` equals what was read and is well-formed, and the attachment count equals what Confluence reported. Then the folder is renamed to `<slug>/`.
+5. **Re-check** the content. If its version or status changed while it was archived, or its attachments (ID and version), top-level comments or labels did (none of which changes the version), the bundle is kept, reported as stale, and nothing is deleted. Replies are not re-checked.
+6. **Delete** (trash). If the delete fails, the bundle is kept and the error reports both facts.
+
+If anything fails in steps 3–4, nothing is deleted and the incomplete `<slug>.partial/` folder is left for inspection; remove it before retrying.
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `content_id` | string | Yes | Numeric page or blog post ID |
+| `version` | number | Yes | Version from your most recent `get_page` call |
+| `output_dir` | string | Yes | Existing directory under the working directory |
+| `source` | string | No | As for `delete_page`. Treated as destructive unconditionally. |
+| `confirm_token` | string | No | Soft-confirmation token; bound to the version and bundle path |
+| `batch_token` | string | No | From `authorise_destructive_writes`, when the ID is in its `page_ids` |
+
+On success, `structuredContent` has `kind: "archived_and_deleted"`, `page_id`, `content_type`, `title`, `last_version`, `bundle_path`, `metadata_sha256`, `file_count`, `attachment_count` and `disposition: "trashed"`.
+
+There is no restore tool yet; a test re-creates a post from `storage.xhtml` and compares the storage format.
 
 ---
 

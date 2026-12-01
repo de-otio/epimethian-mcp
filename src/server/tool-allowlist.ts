@@ -11,7 +11,7 @@
  *   - `allowed_tools` and `denied_tools` are mutually exclusive — one is
  *     an error during startup.
  *   - Unknown tool names (not in KNOWN_TOOLS) are rejected so a typo
- *     like `delete_pages` can't silently accept the call.
+ *     like `delete_pagez` can't silently accept the call.
  *
  * Spec:
  *   doc/design/investigations/investigate-prompt-injection-hardening/08-capability-scoping.md
@@ -33,6 +33,9 @@ export const KNOWN_TOOLS = [
   "create_blog_post",
   "update_blog_post",
   "delete_page",
+  "delete_blog_post",
+  "archive_and_delete",
+  "delete_pages",
   "update_page_section",
   "update_page_sections",
   "authorise_destructive_writes",
