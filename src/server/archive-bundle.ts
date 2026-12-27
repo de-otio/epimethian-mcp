@@ -139,12 +139,23 @@ function decodeEntities(s: string): string {
     .replace(/&amp;/g, "&");
 }
 
+/** Remove tags until none is left: one pass can join the rest into a new tag. */
+function stripTags(s: string): string {
+  let previous: string;
+  let current = s;
+  do {
+    previous = current;
+    current = current.replace(/<[^>]*>/g, "");
+  } while (current !== previous);
+  return current;
+}
+
 /** Plain text of an inline-comment marker's passage, keyed by marker ref. */
 export function inlineMarkerText(storage: string): Map<string, string> {
   const out = new Map<string, string>();
   const re = /<ac:inline-comment-marker\b[^>]*\bac:ref="([^"]+)"[^>]*>([\s\S]*?)<\/ac:inline-comment-marker>/g;
   for (let m = re.exec(storage); m !== null; m = re.exec(storage)) {
-    const text = decodeEntities(m[2].replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+    const text = decodeEntities(stripTags(m[2])).replace(/\s+/g, " ").trim();
     out.set(m[1], (out.get(m[1]) ? `${out.get(m[1])} ` : "") + text);
   }
   return out;

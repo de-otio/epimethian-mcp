@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Updated dependencies to clear all open advisories: `cross-spawn`, `hono`,
+  `css-what` and `domutils` (bundled into the CLI), `vite` and `semver`
+  (development only). `node-html-parser` stays on 7: version 9 restructures
+  markup the way a browser does, which could change page content on a round
+  trip.
+
 ## [7.7.0] - 2026-12-01 - batch delete, blog delete, archive and delete
 
 ### Added
