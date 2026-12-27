@@ -1,20 +1,27 @@
-# Calls the org-shared workflow that runs Claude against each Dependabot PR
-# to check for supply-chain attack signals, then enables auto-merge if
-# approved. See https://github.com/de-otio/.github for implementation.
+# Calls the org-shared workflow that enables auto-merge on Dependabot's minor
+# and patch bumps; majors wait for a person. GitHub merges once the required
+# checks pass, so this branch must have at least one required check: without
+# one, the PR merges at once. See https://github.com/de-otio/.github.
+#
+# `pull_request`, not `pull_request_target`: since 2026-12-02 GitHub blocks the
+# latter by default in public repos (every run was a startup_failure). Dependabot
+# branches live in this repo, so the `permissions` below are enough.
 
-name: Dependabot review
+name: Dependabot auto-merge
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
   pull-requests: write
-  id-token: write
 
 jobs:
-  review:
+  automerge:
     if: github.actor == 'dependabot[bot]'
     uses: de-otio/.github/.github/workflows/dependabot-claude-review.yml@main
-    secrets: inherit
