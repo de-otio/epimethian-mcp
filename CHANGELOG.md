@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.7.1] - 2026-12-28 - security updates
+
 ### Security
 - Updated dependencies to clear all open advisories: `cross-spawn`, `hono`,
   `css-what` and `domutils` (bundled into the CLI), `vite` and `semver`
